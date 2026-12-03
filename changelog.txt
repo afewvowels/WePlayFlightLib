@@ -1,4 +1,9 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.2.0
+Date: 2026-11-22
+  Features:
+    - Drones grow as they climb: new option ground_scale (default 0.4) sets their size on the ground, and they ease up to full size at cruise altitude, then shrink again as they come in to land. The shadow scales with them. Set ground_scale = 1 to keep the old always-full-size look.
+---------------------------------------------------------------------------------------------------
 Version: 0.1.9
 Date: 2026-11-15
   Optimizations:

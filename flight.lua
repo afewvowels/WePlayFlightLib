@@ -60,6 +60,8 @@ Flight.DEFAULTS = {
   bank_tilt = 0.025,      -- squeeze mode only: turns of sprite rotation at full bank (9 degrees)
 
   shadow_ratio = 0.5,     -- shadow moves this many tiles east per tile of altitude
+  ground_scale = 0.4,     -- sprite size on the ground, growing to full size at cruise
+                          -- altitude (1 = always full size)
   render_layer = "air-object",
   map_interval = 10,      -- ticks between map dot moves
 
@@ -652,6 +654,16 @@ function Flight.render(f)
     local squeeze = f.bank_squeeze * abs(bank)
     sx, sy = 1 - squeeze * wx * wx, 1 - squeeze * wy * wy
     tilt = f.bank_tilt * bank * wx
+  end
+
+  -- Small on the ground, full size at cruise altitude. Altitude already eases in
+  -- and out along a path, so a straight blend keeps that easing. Rounded to 1%
+  -- so the sprite scale is only rewritten while it's actually growing.
+  local ground = f.ground_scale or 1 -- flights saved before 0.2.0 stay full size
+  if ground ~= 1 then
+    local lift = max(0, min(1, f.altitude / max(0.001, f.cruise_altitude)))
+    local size = floor((ground + (1 - ground) * lift) * 100 + 0.5) / 100
+    sx, sy = sx * size, sy * size
   end
 
   -- The map dot, only while it's shown (and only every map_interval ticks).
