@@ -29,12 +29,39 @@ Flight.step(f) returns nil, or one of these events:
   "orbiting"     the drone reached its circle and started orbiting
   "leader_lost"  a follower's leader was destroyed (now cruising)
 
+Coasting (opt in with coast_min > 0): on a long, level, straight stretch of a
+path at cruise height and speed, the drone hands itself to an invisible
+projectile ("wp-flight-carrier"). Its render objects are attached to that
+projectile, so the engine moves them and Flight.step does nothing until the
+stretch ends. Then it picks up the path where the projectile got to.
+  "coast"        Flight.step just started coasting: move anything of your own that
+                 follows the drone onto Flight.carrier_target(f, ox, oy) (offset from
+                 its ground position; it corrects for the projectile's grid snap)
+  "coast_end"    coasting just ended (move your own render objects off the
+                 projectile now: it's destroyed on the next Flight.step, and
+                 destroying it takes anything still attached with it). Re-planning
+                 a coasting drone (fly_to_pad, fly_to, orbit...) ends coasting the
+                 same way, without an event.
+f.pos is not updated while coasting: use Flight.ground(f) / Flight.air(f).
+Don't move a coasting drone's render objects in or out of the flight table
+(culling): Long Haul skips its cull checks while f.coast is set, and un-hides a
+culled drone when it starts coasting (then calls Flight.render and Flight.attach).
+
 Culling: set f.hidden = true for a drone nobody can see and Flight.step keeps
 flying it (and moving its map dot) without updating its render objects. Clear
 it and set f.frame = -1 to have the next step redraw it.
 ------------------------------------------------------------------------------]]
 
 local Flight = {}
+
+-- Set Flight.debug = true (e.g. from a console command in your mod) to log every
+-- flight's position each tick to factorio-current.log. Not saved: it's for testing.
+Flight.debug = false
+
+local function trace(f, what, x, y, extra)
+  log(string.format("[WPFL] tick=%d id=%s %s x=%.4f y=%.4f alt=%.3f bank=%.4f%s",
+    game.tick, tostring(f.id), what, x, y, f.altitude, f.bank or 0, extra or ""))
+end
 
 local TAU = 2 * math.pi
 local atan2 = math.atan2 or math.atan
@@ -60,6 +87,9 @@ Flight.DEFAULTS = {
   bank_tilt = 0.025,      -- squeeze mode only: turns of sprite rotation at full bank (9 degrees)
 
   shadow_ratio = 0.5,     -- shadow moves this many tiles east per tile of altitude
+  coast_min = 0,          -- tiles: coast straight stretches at least this long on an
+                          -- engine projectile instead of stepping every tick (0 = off)
+  carrier = "wp-flight-carrier", -- the projectile prototype that carries coasting drones
   ground_scale = 0.4,     -- sprite size on the ground, growing to full size at cruise
                           -- altitude (1 = always full size)
   render_layer = "air-object",
@@ -204,9 +234,25 @@ function Flight.new(o)
   local s = o.sprites
   f.anim = { r_body = s.body, r_shadow = s.shadow, r_glow = s.glow }
   f.bank_index = floor((f.banks - 1) / 2 + 0.5) -- level
-  local function draw(name, tint)
+  if o.map then
+    f.map_spec = { sprite = o.map.sprite, tint = o.map.tint, scale = o.map.scale or 3 }
+    f.map_visible = o.map.visible ~= false
+  end
+  Flight.redraw(f)
+  Flight.render(f)
+  return f
+end
+
+-- (Re)create any of the drone's render objects that are missing or gone. Flight.new
+-- uses it; it's also the safety net if a coasting drone's projectile was destroyed
+-- by something else (which takes everything attached to it along).
+function Flight.redraw(f)
+  local function draw(key, tint)
+    local r = f[key]
+    if r and r.valid then return end
+    local name = f.anim[key]
     if f.split_banks then name = name .. "-" .. f.bank_index end
-    return rendering.draw_animation({
+    f[key] = rendering.draw_animation({
       animation = name,
       animation_speed = 0,
       animation_offset = 0,
@@ -217,27 +263,35 @@ function Flight.new(o)
     })
   end
   -- Shadow first so the plane always draws on top of it.
-  if s.shadow then f.r_shadow = draw(s.shadow) end
-  f.r_body = draw(s.body)
-  if s.glow then f.r_glow = draw(s.glow, o.glow_tint) end
-  if o.map then
+  if f.anim.r_shadow then draw("r_shadow") end
+  draw("r_body")
+  if f.anim.r_glow then draw("r_glow", f.glow_tint) end
+  local m = f.map_spec
+  if m and not (f.r_map and f.r_map.valid) then
     f.r_map = rendering.draw_sprite({
-      sprite = o.map.sprite,
-      target = f.pos,
+      sprite = m.sprite,
+      target = { x = f.pos.x, y = f.pos.y },
       surface = f.surface,
-      tint = o.map.tint,
-      x_scale = o.map.scale or 3,
-      y_scale = o.map.scale or 3,
+      tint = m.tint,
+      x_scale = m.scale,
+      y_scale = m.scale,
       render_mode = "chart",
-      visible = o.map.visible ~= false,
+      visible = f.map_visible,
     })
-    f.map_visible = o.map.visible ~= false
   end
-  Flight.render(f)
-  return f
+  f.frame = -1
 end
 
 function Flight.destroy(f)
+  local c = f.coast
+  if c then
+    f.coast = nil
+    if c.entity and c.entity.valid then c.entity.destroy() end
+  end
+  if f.drop then
+    if f.drop.valid then f.drop.destroy() end
+    f.drop = nil
+  end
   for _, key in pairs({ "r_body", "r_shadow", "r_glow", "r_map" }) do
     local r = f[key]
     if r and r.valid then r.destroy() end
@@ -248,19 +302,187 @@ end
 
 -- Where the drone is: ground position, altitude, and the point in the air where
 -- it's drawn (handy for laser beams and explosions).
-function Flight.ground(f) return { x = f.pos.x, y = f.pos.y } end
-function Flight.air(f) return { x = f.pos.x, y = f.pos.y - f.altitude } end
+-- While coasting, f.pos is where it started: work out where the projectile is now.
+local function live_pos(f)
+  local c = f.coast
+  if not c then return f.pos end
+  if c.entity and c.entity.valid then
+    local p = c.entity.position
+    return { x = p.x + (c.cx or 0), y = p.y + (c.cy or 0) }
+  end
+  local k = max(0, game.tick - c.tick) * c.v
+  return { x = c.x + c.dx * k, y = c.y + c.dy * k }
+end
+
+-- A render target riding the projectile, `ox`, `oy` tiles from the drone's ground
+-- position. The game snaps a new projectile to the tile grid, so this adds back the
+-- difference between where the drone was and where the projectile actually appeared.
+local function carrier_target(f, entity, ox, oy)
+  local c = f.coast
+  return { entity = entity, offset = { (c and c.cx or 0) + ox, (c and c.cy or 0) + oy } }
+end
+
+function Flight.ground(f) local p = live_pos(f) return { x = p.x, y = p.y } end
+function Flight.air(f) local p = live_pos(f) return { x = p.x, y = p.y - f.altitude } end
+
+-- (Re)attach the drone's render objects to its projectile, e.g. after un-hiding a
+-- drone that started coasting while culled. Does nothing if it isn't coasting.
+function Flight.attach(f)
+  local carrier = Flight.carrier(f)
+  if carrier then Flight.attach_to(f, carrier) end
+end
+
+-- A render target for your own objects that should follow a coasting drone, `ox`, `oy`
+-- tiles from its ground position (e.g. 0, -f.altitude for its air position). nil when
+-- the drone isn't coasting.
+function Flight.carrier_target(f, ox, oy)
+  local entity = Flight.carrier(f)
+  return entity and carrier_target(f, entity, ox or 0, oy or 0) or nil
+end
+
+-- The projectile carrying a coasting drone (nil when it isn't coasting).
+function Flight.carrier(f)
+  local c = f.coast
+  return c and c.entity and c.entity.valid and c.entity or nil
+end
 
 function Flight.set_map_visible(f, visible)
   f.map_visible = visible
   if f.r_map and f.r_map.valid then
     f.r_map.visible = visible
-    if visible then f.r_map.target = { x = f.pos.x, y = f.pos.y } end
+    -- a coasting drone's dot is riding its projectile: leave it there
+    if visible and not f.coast then f.r_map.target = { x = f.pos.x, y = f.pos.y } end
   end
 end
 
 function Flight.set_glow_tint(f, tint)
   if f.r_glow and f.r_glow.valid then f.r_glow.color = tint end
+end
+
+-- Coasting ---------------------------------------------------------------------------
+-- A coasting drone's render objects ride an invisible projectile. Timing: a projectile
+-- doesn't move on the tick it's made, so it starts right where the drone is drawn. When
+-- coasting ends, the drone carries on from where the projectile actually got to.
+
+-- Where a coasting drone's objects sit relative to the projectile under them.
+function Flight.attach_to(f, entity)
+  local alt = f.altitude
+  for _, key in pairs({ "r_body", "r_glow" }) do
+    local r = f[key]
+    if r and r.valid then r.target = carrier_target(f, entity, 0, -alt) end
+  end
+  local shadow = f.r_shadow
+  if shadow and shadow.valid then shadow.target = carrier_target(f, entity, alt * f.shadow_ratio, 0) end
+  local r_map = f.r_map
+  if r_map and r_map.valid then r_map.target = carrier_target(f, entity, 0, 0) end
+end
+
+-- Hand the drone to a projectile if it's on a long enough level straight at cruise
+-- height and speed. Returns true if it did.
+local function try_coast(f)
+  local p = f.path
+  if not p then return false end
+  if abs(f.bank) > 0.01 or abs(f.bank_target) > 0.01 then return false end
+
+  -- The stretch where altitude and speed are both at cruise (see path_altitude and
+  -- path_speed), cut off at the end of the current straight segment.
+  local air = p.total - p.roll_up - p.roll_down
+  if air <= 0 then return false end
+  local climb = min(f.climb_distance, air / 2)
+  local from = p.roll_up + climb
+  if p.roll_up > 0 then from = max(from, p.roll_up + 10) end
+  local to = p.total - p.roll_down - climb
+  if p.roll_down > 0 then to = min(to, p.total - p.roll_down - 12) end
+  local i = p.segment
+  local seg_end = p.cumulative[i + 1]
+  if not seg_end then return false end
+  to = min(to, seg_end) - 1 -- stop a tile early, so the drone resumes on this segment
+  local s = p.s
+  if s < from then return false end
+
+  local v = f.speed
+  if to - s < f.coast_min then return false end
+  if p.coast_retry and s < p.coast_retry then return false end
+
+  local a, b = p.points[i], p.points[i + 1]
+  local len = p.cumulative[i + 1] - p.cumulative[i]
+  if len <= 0 then return false end
+  local dx, dy = (b.x - a.x) / len, (b.y - a.y) / len
+
+  -- Only over generated map: stop short of the first chunk that isn't (an entity
+  -- can't live there, and losing the projectile would take the sprites with it).
+  local surface = f.surface
+  for k = 0, to - s, 16 do
+    local x, y = f.pos.x + dx * k, f.pos.y + dy * k
+    if not surface.is_chunk_generated({ floor(x / 32), floor(y / 32) }) then
+      to = s + k - 16
+      break
+    end
+  end
+  local ticks = floor((to - s) / v)
+  if ticks * v < f.coast_min then
+    p.coast_retry = s + 16 -- unexplored land ahead: look again a few chunks' worth later
+    return false
+  end
+  local start = { x = f.pos.x, y = f.pos.y }
+  local reach = (ticks + 30) * v -- aim well past the end: arriving would destroy it early
+  local entity = f.surface.create_entity({
+    name = f.carrier,
+    position = start,
+    target = { x = start.x + dx * reach, y = start.y + dy * reach },
+    speed = v,
+    max_range = reach + 10,
+  })
+  if not entity then return false end
+  local ep = entity.position -- snapped to the tile grid: remember by how much
+  f.coast = {
+    entity = entity, tick = game.tick, until_tick = game.tick + ticks,
+    s = s, v = v, x = f.pos.x, y = f.pos.y, dx = dx, dy = dy,
+    cx = f.pos.x - ep.x, cy = f.pos.y - ep.y,
+  }
+  Flight.attach_to(f, entity)
+  return true
+end
+
+-- Pick the path back up where the projectile got to (keeps the projectile: the
+-- caller moves the render objects off it before destroying it).
+local function sync_coast(f)
+  local c = f.coast
+  local ticks = max(0, game.tick - c.tick - 1) -- (age only: the position comes from the projectile)
+  -- How far along the line it got: from the projectile itself when it's there (so
+  -- the drone carries on from exactly where it was drawn), else from the clock.
+  local along = ticks * c.v
+  if c.entity and c.entity.valid then
+    local p = c.entity.position
+    local px, py = p.x + (c.cx or 0), p.y + (c.cy or 0)
+    along = max(0, (px - c.x) * c.dx + (py - c.y) * c.dy)
+  end
+  f.path.s = c.s + along
+  f.pos = { x = c.x + c.dx * along, y = c.y + c.dy * along }
+  f.age = f.age + ticks
+  f.coast = nil
+  f.frame = -1 -- full redraw: moves every render object back to a position target
+  return c.entity
+end
+
+-- Move the map dot off the projectile and keep the projectile until the next step,
+-- so the mod can move its own render objects off it first (see "coast_end").
+local function drop_carrier(f, entity)
+  local r_map = f.r_map
+  if r_map and r_map.valid then r_map.target = { x = f.pos.x, y = f.pos.y } end
+  if entity and entity.valid then
+    f.drop = entity
+  else
+    Flight.redraw(f) -- something else destroyed it, and everything attached went with it
+  end
+end
+
+-- Stop coasting right now (before re-planning, parking, destroying...).
+local function settle(f)
+  if not f.coast then return end
+  local entity = sync_coast(f)
+  Flight.render(f)
+  drop_carrier(f, entity)
 end
 
 -- Path mode ------------------------------------------------------------------------
@@ -304,6 +526,7 @@ end
 --                                 each pad, like an airport traffic pattern
 function Flight.fly_to_pad(f, to_pad, to_dir, opts)
   opts = opts or {}
+  settle(f)
   local points, roll_up = {}, 0
   if opts.straight then
     points[1] = { x = (opts.from_pad or f.pos).x, y = (opts.from_pad or f.pos).y }
@@ -333,6 +556,7 @@ end
 -- where it started. Ends in "cruise" mode with an "arrived" event.
 function Flight.fly_to(f, target, end_dir, opts)
   opts = opts or {}
+  settle(f)
   local points, roll_up = {}, 0
   local p0, d0
   if opts.from_pad then
@@ -359,6 +583,7 @@ end
 --     most 50% longer than the best one, so a group doesn't all take the same line
 function Flight.orbit(f, center, radius, clockwise, opts)
   opts = opts or {}
+  settle(f)
   local spin = clockwise == false and -1 or 1
   local orbit = { center = { x = center.x, y = center.y }, radius = radius, spin = spin }
 
@@ -405,6 +630,7 @@ end
 -- relative to the leader's position and heading. Followers should be stepped
 -- after their leader each tick. See Flight.formation_slot for ready-made slots.
 function Flight.follow(f, leader, slot)
+  settle(f)
   f.mode = "follow"
   f.leader = leader
   f.slot = { forward = slot.forward, right = slot.right }
@@ -423,12 +649,14 @@ end
 
 -- Fly straight ahead at cruise altitude.
 function Flight.cruise(f)
+  settle(f)
   f.mode = "cruise"
   f.path, f.leader = nil, nil
 end
 
 -- Stop dead where it is (on the ground; for parking without a path).
 function Flight.park(f)
+  settle(f)
   f.mode = "parked"
   f.path, f.leader, f.orbit = nil, nil, nil
   f.vx, f.vy = 0, 0
@@ -576,6 +804,33 @@ end
 -- before their followers). Returns an event string or nil (see the top of the file).
 function Flight.step(f)
   if f.dead then return end
+  local drop = f.drop
+  if drop then -- last coast's projectile: everything has been moved off it by now
+    f.drop = nil
+    if drop.valid then drop.destroy() end
+  end
+  local carrier
+  if f.coast then
+    if game.tick < f.coast.until_tick then
+      if Flight.debug then
+        local e = f.coast.entity
+        if e and e.valid then
+          local p = live_pos(f)
+          trace(f, "coasting", p.x, p.y, string.format(" raw_x=%.4f raw_y=%.4f", e.position.x, e.position.y))
+        end
+      end
+      return -- the engine is flying it
+    end
+    if Flight.debug then
+      local e, c = f.coast.entity, f.coast
+      if e and e.valid then
+        trace(f, "coast-end-read", e.position.x, e.position.y,
+          string.format(" clock_x=%.4f clock_y=%.4f", c.x + c.dx * c.v * (game.tick - c.tick - 1),
+            c.y + c.dy * c.v * (game.tick - c.tick - 1)))
+      end
+    end
+    carrier = sync_coast(f)
+  end
   f.age = f.age + 1
   local pos, heading, event = move(f)
 
@@ -598,6 +853,23 @@ function Flight.step(f)
   if not f.banking_off then f.bank = f.bank + (level - f.bank) * f.bank_ease else f.bank = 0 end
 
   Flight.render(f)
+  if Flight.debug then
+    trace(f, f.mode, f.pos.x, f.pos.y, string.format(" heading=%.4f frame=%s bank_index=%s",
+      f.heading, tostring(f.heading_frame), tostring(f.bank_index)))
+  end
+  if carrier then
+    drop_carrier(f, carrier)
+    return event or "coast_end"
+  end
+  if (f.coast_min or 0) > 0 and f.mode == "path" and try_coast(f) then
+    if Flight.debug then
+      local c = f.coast
+      trace(f, "coast-start", c.entity.position.x + c.cx, c.entity.position.y + c.cy,
+        string.format(" snap_x=%.4f snap_y=%.4f dx=%.4f dy=%.4f v=%.4f ticks=%d",
+          -c.cx, -c.cy, c.dx, c.dy, c.v, c.until_tick - c.tick))
+    end
+    return event or "coast"
+  end
   return event
 end
 

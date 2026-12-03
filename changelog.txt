@@ -1,4 +1,10 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.2.1
+Date: 2026-12-03
+  Features:
+    - Coasting (opt in with coast_min, in tiles): on a long, level, straight stretch at cruise height, a drone rides an invisible projectile and its sprite, shadow and map dot are attached to it, so the game engine moves it with no Lua each tick. It picks its path back up before the next turn. New events "coast" and "coast_end", and Flight.carrier(f) for attaching your own render objects. Flight.ground and Flight.air give the live position while coasting.
+    - Flight.redraw(f) recreates any of a drone's render objects that are missing, Flight.attach(f) re-attaches them to a coasting drone's projectile, and Flight.carrier_target(f, ox, oy) gives a render target for your own objects that follow a coasting drone.
+---------------------------------------------------------------------------------------------------
 Version: 0.2.0
 Date: 2026-11-22
   Features:

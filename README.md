@@ -70,6 +70,24 @@ end)
 
 `Flight.play_sounds(flights, "sound-name", range, max_sounds)` plays a flying sound for drones near players, a few at a time. Call it about every half second.
 
+## Coasting (0.2.1)
+
+Long straight stretches can be flown by the game engine instead of your script. Set `coast_min` (tiles) when you create the flight:
+
+```lua
+local f = Flight.new({ ..., coast_min = 32 })
+```
+
+When a path reaches a level, straight stretch at cruise height and speed that's at least that long (and over generated map), the drone spawns an invisible `wp-flight-carrier` projectile and its sprite, shadow and map dot are attached to it. `Flight.step` returns straight away until the stretch ends, then picks the path back up where the projectile got to.
+
+- `Flight.step` returns `"coast"` when coasting starts. Move your own render objects that follow the drone onto `Flight.carrier_target(f, ox, oy)`, an offset from the drone's ground position (e.g. `r.target = Flight.carrier_target(f, 0, -f.altitude)` for its air position). It corrects for the game snapping new projectiles to the tile grid.
+- If you cull drones, un-hide one when it starts coasting, then call `Flight.render(f)` and `Flight.attach(f)`. Attached objects cost nothing to draw.
+- `Flight.debug = true` logs every flight's position each tick to factorio-current.log.
+- It returns `"coast_end"` when it ends. Move your objects back to positions in that same tick: the projectile is destroyed on the next step, and destroying it destroys anything still attached.
+- `fly_to_pad`, `fly_to`, `orbit`, `follow`, `cruise` and `park` end coasting first, without an event, so move your objects after calling them too.
+- `f.pos` isn't updated while coasting. Use `Flight.ground(f)` / `Flight.air(f)`.
+- Don't cull a coasting drone (moving its render objects off the flight table): wait for `"coast_end"`.
+
 ## Example: Attack Drones
 
 ```lua
